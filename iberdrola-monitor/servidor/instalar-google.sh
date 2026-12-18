@@ -25,6 +25,8 @@ set -e
 md() { curl -fs -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/$1"; }
 CLAVE=$(md instance/attributes/cargadores-clave)
 TEMA=$(md instance/attributes/cargadores-tema)
+TG_TOKEN=$(md instance/attributes/cargadores-telegram-token || true)
+TG_CHAT=$(md instance/attributes/cargadores-telegram-chat || true)
 IP=$(md instance/network-interfaces/0/access-configs/0/external-ip)
 DOMINIO="${IP//./-}.sslip.io"
 
@@ -82,6 +84,21 @@ DEFAULTS = {
     "clave": "",
     "escuchar": "127.0.0.1:8080",
     "avisar_tambien_ocupado": False,
+    # Avisos también por Telegram (opcional)
+    "telegram_token": "",
+    "telegram_chat": "",
+    # Renovación automática con refresh token (como la app oficial)
+    "auth_url": "https://login-rp.iberdrola.com/oauth/token",
+    "client_id": "6K4rRPc6x0LmBO7FLWKxrqhBewNEYbuU",
+}
+
+UA_AUTH = "azkarga/4430102 CFNetwork/3896.200.61 Darwin/27.2.0"
+UA_API = "azkarga/4.43.1 (es.iberdrola.recargaverde; build:4430102; iOS 27.2.0) Alamofire/4.9.1"
+HEADERS_APP = {
+    "Accept-Language": "es-ES", "Plataforma": "iOS", "versionApp": "IOS-4.43.1",
+    "societyId": "1", "darkMode": "1", "Cache-Control": "no-cache",
+    "deviceModel": "iPhone18,1", "User-Agent": UA_API,
+    "Content-Type": "application/json", "Accept": "application/json",
 }
 
 LIBRE, OCUPADO, RESERVADO, FUERA, DESCONOCIDO = (
@@ -180,6 +197,39 @@ class SesionRechazada(Exception):
     pass
 
 
+def pedir_token(refresh: str) -> dict:
+    """Canjea el refresh token por un access token nuevo (Auth0 de Iberdrola)."""
+    datos = json.dumps({"grant_type": "refresh_token", "client_id": CFG["client_id"],
+                        "refresh_token": refresh}).encode()
+    req = urllib.request.Request(CFG["auth_url"], data=datos, method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": UA_AUTH})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        cuerpo = e.read().decode("utf-8", "replace")[:200]
+        if e.code in (400, 401, 403):
+            raise SesionRechazada(f"renovación rechazada ({e.code}: {cuerpo})")
+        raise RuntimeError(f"renovación HTTP {e.code}")
+    if not res.get("access_token"):
+        raise SesionRechazada("renovación sin access_token")
+    return res
+
+
+def cabeceras_sesion(sesion: dict) -> dict:
+    """Devuelve las cabeceras listas para consultar; renueva el token si hace falta."""
+    if "refresh" not in sesion:
+        return sesion["headers"]
+    if not sesion.get("access") or time.time() > sesion.get("exp", 0) - 300:
+        res = pedir_token(sesion["refresh"])
+        sesion.update(access=res["access_token"],
+                      refresh=res.get("refresh_token") or sesion["refresh"],
+                      exp=time.time() + int(res.get("expires_in") or 36000))
+        guardar_json("sesion.json", sesion)
+        log("token renovado, válido hasta", hora(sesion["exp"]))
+    return dict(HEADERS_APP, Authorization=f"Bearer {sesion['access']}")
+
+
 def cuerpo_zona() -> bytes:
     z = CFG["zona"]
     dlat = z["radio_m"] / 111_320
@@ -244,6 +294,14 @@ def consultar(headers: dict) -> dict:
 # ------------------------------------------------------------------ avisos
 def avisar(titulo: str, mensaje: str, prioridad: int = 3, tags: list | None = None) -> None:
     log("AVISO", titulo, "|", mensaje)
+    if CFG.get("telegram_token") and CFG.get("telegram_chat"):
+        try:
+            d = json.dumps({"chat_id": CFG["telegram_chat"], "text": f"{titulo}\n{mensaje}"}).encode()
+            r = urllib.request.Request(f"https://api.telegram.org/bot{CFG['telegram_token']}/sendMessage",
+                                       data=d, headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(r, timeout=15).close()
+        except Exception as e:  # noqa: BLE001
+            log("no se pudo enviar Telegram:", e)
     if not CFG.get("ntfy_tema"):
         return
     datos = json.dumps({"topic": CFG["ntfy_tema"], "title": titulo, "message": mensaje,
@@ -272,9 +330,12 @@ def resumen() -> str:
             else:
                 lineas.append(f"❔ {nombre}: sin datos")
         sesion = leer_json("sesion.json", None)
-        exp = caducidad(sesion["headers"]) if sesion else None
         lineas.append(f"Última consulta: {hora(ESTADO['ultima'])}")
-        lineas.append(f"Sesión válida hasta: {hora(exp)}" if exp else "Sin sesión cargada")
+        if sesion and "refresh" in sesion:
+            lineas.append("Sesión: se renueva sola")
+        else:
+            exp = caducidad(sesion["headers"]) if sesion else None
+            lineas.append(f"Sesión válida hasta: {hora(exp)}" if exp else "Sin sesión cargada")
         if ESTADO.get("error"):
             lineas.append("⚠️ " + ESTADO["error"])
         return "\n".join(lineas)
@@ -295,7 +356,8 @@ def _ciclo() -> None:
         with LOCK:
             ESTADO["error"] = "Sin sesión: súbela con el Atajo."
         return
-    exp = caducidad(sesion["headers"])
+    automatica = "refresh" in sesion
+    exp = None if automatica else caducidad(sesion["headers"])
     ahora = time.time()
 
     if exp and 0 < exp - ahora < 30 * 60 and not ESTADO["aviso_pronto"]:
@@ -305,17 +367,21 @@ def _ciclo() -> None:
         ESTADO["aviso_pronto"] = True
 
     try:
-        actual = consultar(sesion["headers"])
+        actual = consultar(cabeceras_sesion(sesion))
     except SesionRechazada as e:
-        caducado = exp is not None and exp <= ahora
-        msg = ("Sesión caducada" if caducado else
+        if automatica and "renovación" not in str(e):
+            sesion["exp"] = 0  # fuerza renovar el token en la próxima vuelta
+            guardar_json("sesion.json", sesion)
+        caducado = automatica and "renovación" in str(e) or (exp is not None and exp <= ahora)
+        msg = (("Sesión caducada" + (f" ({e})" if automatica else "")) if caducado else
                f"Iberdrola rechaza la petición ({e}) aunque el token aún vale: "
                "puede que bloquee al servidor de Google")
         with LOCK:
             ESTADO["error"] = msg
             if not ESTADO["aviso_caducada"]:
                 avisar("⚠️ " + ("Sesión Iberdrola caducada" if caducado else "Iberdrola rechaza la consulta"),
-                       msg + ". Copia la petición en Stream y pulsa el Atajo.", 4, ["warning"])
+                       msg + (". Abre «Cargadores Cartagena» en Scriptable y pulsa «Enviar sesión al servidor»."
+                              if automatica else ". Copia la petición en Stream y pulsa el Atajo."), 4, ["warning"])
                 ESTADO["aviso_caducada"] = True
             guardar_json("estado.json", ESTADO)
         return
@@ -388,6 +454,21 @@ class Manejador(BaseHTTPRequestHandler):
             return self._responder(400, "Cuerpo vacío o demasiado grande")
         texto = self.rfile.read(n).decode("utf-8", "replace")
         try:
+            refresh = json.loads(texto).get("refresh_token")
+        except (ValueError, AttributeError):
+            refresh = None
+        if refresh:
+            sesion = {"refresh": refresh, "access": None, "exp": 0, "subida": time.time()}
+            try:
+                cabeceras_sesion(sesion)  # comprueba que la renovación funciona y la guarda
+            except Exception as e:  # noqa: BLE001
+                return self._responder(400, f"❌ Iberdrola no acepta esa sesión: {e}")
+            with LOCK:
+                ESTADO.update(aviso_caducada=False, aviso_pronto=False)
+            log("sesión automática (refresh token) guardada")
+            ciclo()
+            return self._responder(200, "✅ Sesión guardada: el servidor la renovará solo.\n" + resumen())
+        try:
             headers = parsear_peticion(texto)
         except ValueError as e:
             return self._responder(400, f"❌ {e}")
@@ -422,11 +503,11 @@ if __name__ == "__main__":
         sys.exit(0)
 EOF_PY
 
-python3 - "$CLAVE" "$TEMA" <<'EOF_CFG'
+python3 - "$CLAVE" "$TEMA" "$TG_TOKEN" "$TG_CHAT" <<'EOF_CFG'
 import json, os, sys
 p = "/etc/cargadores/config.json"
 cfg = json.load(open(p)) if os.path.exists(p) else {}
-cfg.update(clave=sys.argv[1], ntfy_tema=sys.argv[2])
+cfg.update(clave=sys.argv[1], ntfy_tema=sys.argv[2], telegram_token=sys.argv[3], telegram_chat=sys.argv[4])
 json.dump(cfg, open(p, "w"), ensure_ascii=False, indent=1)
 os.chmod(p, 0o600)
 EOF_CFG
