@@ -38,7 +38,7 @@ DATA_DIR = os.environ.get("STATE_DIRECTORY", "/var/lib/cargadores").split(":")[0
 DEFAULTS = {
     "url_api": "https://eva.iberdrola.com/veappapi/map/getMapChargePoints",
     "cargadores": {"145612": "Puertas de San José", "145613": "Paseo Alfonso XIII"},
-    "zona": {"lat": 37.603752, "lon": -0.978295, "radio_m": 40},
+    "zona": {"lat": 37.6055, "lon": -0.9795, "radio_m": 420},  # misma zona que el script del iPhone
     "intervalo_segundos": 60,
     "ntfy_servidor": "https://ntfy.sh",
     "ntfy_tema": "",
