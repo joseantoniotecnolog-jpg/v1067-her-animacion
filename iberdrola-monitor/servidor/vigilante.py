@@ -281,6 +281,31 @@ ESTADO = leer_json("estado.json", {"cargadores": {}, "ultima": None, "error": No
                                    "aviso_caducada": False, "aviso_pronto": False})
 
 
+def estado_json() -> dict:
+    with LOCK:
+        return {
+            "vigilando": bool(ESTADO.get("vigilando")),
+            "desde": hora(ESTADO.get("vigilando_desde")) if ESTADO.get("vigilando") else None,
+            "ultima": hora(ESTADO.get("ultima")),
+            "error": ESTADO.get("error"),
+            "cargadores": {CFG["cargadores"][c]: (ESTADO["cargadores"].get(c) or {}).get("estado", DESCONOCIDO)
+                           for c in CFG["cargadores"]},
+        }
+
+
+def cambiar_vigilancia(on: bool) -> None:
+    with LOCK:
+        if on and not ESTADO.get("vigilando"):
+            ESTADO.update(vigilando=True, vigilando_desde=time.time())
+            avisar("👀 Vigilando", "San José y Alfonso XIII cada minuto. Te aviso aquí cuando quede uno libre.", 2)
+        elif not on and ESTADO.get("vigilando"):
+            ESTADO.update(vigilando=False)
+            avisar("⏹ Vigilancia parada", "La has parado tú.", 2)
+        guardar_json("estado.json", ESTADO)
+    if on:
+        ciclo()  # consulta ya: si alguno está libre, avisa al momento
+
+
 def resumen() -> str:
     with LOCK:
         lineas = []
@@ -297,6 +322,8 @@ def resumen() -> str:
         else:
             exp = caducidad(sesion["headers"]) if sesion else None
             lineas.append(f"Sesión válida hasta: {hora(exp)}" if exp else "Sin sesión cargada")
+        lineas.append(f"Vigilancia: ACTIVA desde {hora(ESTADO.get('vigilando_desde'))}"
+                      if ESTADO.get("vigilando") else "Vigilancia: parada")
         if ESTADO.get("error"):
             lineas.append("⚠️ " + ESTADO["error"])
         return "\n".join(lineas)
@@ -360,14 +387,16 @@ def _ciclo() -> None:
     with LOCK:
         for cid, info in actual.items():
             antes = (ESTADO["cargadores"].get(cid) or {}).get("estado")
-            nombre = CFG["cargadores"][cid]
             if antes and antes != info["estado"] and info["estado"] != DESCONOCIDO:
-                log(f"CAMBIO {nombre}: {antes} → {info['estado']}")
-                if info["estado"] == LIBRE:
-                    avisar(f"✅ {nombre} LIBRE", f"Antes estaba {antes.lower()}.", 5, ["electric_plug"])
-                elif CFG.get("avisar_tambien_ocupado"):
-                    avisar(f"{EMOJI[info['estado']]} {nombre}: {info['estado'].lower()}",
-                           f"Antes estaba {antes.lower()}.", 2)
+                log(f"CAMBIO {CFG['cargadores'][cid]}: {antes} → {info['estado']}")
+        if ESTADO.get("vigilando"):
+            libres = [CFG["cargadores"][c] for c, i in actual.items() if i["estado"] == LIBRE]
+            if libres:
+                nombres = " y ".join(libres)
+                avisar(f"⚡ LIBRE: {nombres}",
+                       f"{hora(time.time())} · ¡Corre! Vigilancia parada; pulsa ☁️ Vigilar para volver a empezar.",
+                       5, ["electric_plug"])
+                ESTADO.update(vigilando=False, encontrado=time.time())
         ESTADO.update(cargadores=actual, ultima=time.time(), error=None,
                       aviso_caducada=False, fallos=0)
         guardar_json("estado.json", ESTADO)
@@ -398,15 +427,32 @@ class Manejador(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def _json(self, obj) -> None:
+        b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
     def do_GET(self):  # noqa: N802
-        if self.path.rstrip("/") != "/estado":
+        ruta = self.path.rstrip("/")
+        if ruta not in ("/estado", "/estado.json"):
             return self._responder(404, "No encontrado")
         if not self._autorizado():
             return self._responder(403, "Clave incorrecta")
+        if ruta == "/estado.json":
+            return self._json(estado_json())
         self._responder(200, resumen())
 
     def do_POST(self):  # noqa: N802
-        if self.path.rstrip("/") != "/sesion":
+        ruta = self.path.rstrip("/")
+        if ruta in ("/vigilar", "/parar"):
+            if not self._autorizado():
+                return self._responder(403, "Clave incorrecta")
+            cambiar_vigilancia(ruta == "/vigilar")
+            return self._json(estado_json())
+        if ruta != "/sesion":
             return self._responder(404, "No encontrado")
         if not self._autorizado():
             return self._responder(403, "Clave incorrecta")
